@@ -1,0 +1,8 @@
+{
+  "GlobalSettings": {},
+  "Selection": {
+    "ExcludeProduct": ["fabric", "powerplatform"],
+    "ExcludeTestId": ["ASD.*"]
+  },
+  "TestSettings": []
+}

@@ -1,0 +1,142 @@
+# Maester 3.x monthly tests for one Microsoft 365 tenant.
+# Requires (see README.md):
+#   - Variable group "maester": TENANTID, CLIENTID, ORGANIZATION (xxx.onmicrosoft.com), CERTPASSWORD (secret)
+#   - Secure file "maester.pfx": the app registration certificate with its private key
+
+trigger: none
+
+schedules:
+  - cron: "0 0 1 * *"
+    displayName: Monthly (1st day, 00:00 UTC)
+    branches:
+      include:
+        - main
+    always: true
+
+parameters:
+  - name: maesterVersion
+    displayName: Maester version ("latest" = newest stable)
+    type: string
+    default: "latest"
+  - name: runZeroTrust
+    displayName: Run Microsoft Zero Trust Assessment (ZTA pack)
+    type: boolean
+    default: true
+
+# Windows: Connect-ZtAssessment looks the certificate up by thumbprint in LocalMachine\My, which fails on Linux.
+# It also runs the assessment's SharePoint and AIP tests, which need Windows.
+pool:
+  vmImage: windows-latest
+
+variables:
+  - group: maester
+  - name: resultsFolder
+    value: $(Build.SourcesDirectory)/test-results
+
+jobs:
+  - job: Maester
+    displayName: Maester
+    # The Zero Trust Assessment can take an hour or more on a large tenant
+    timeoutInMinutes: 360
+    steps:
+      - task: DownloadSecureFile@1
+        name: maesterCert
+        displayName: Download certificate
+        inputs:
+          secureFile: maester.pfx
+
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          # An undefined variable reaches the script as the literal text "$(NAME)", not as an empty value
+          foreach ($name in 'TENANTID', 'CLIENTID', 'ORGANIZATION', 'CERTPASSWORD', 'CERT_PATH') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ([string]::IsNullOrWhiteSpace($value) -or $value -match '^\$\(.+\)$') {
+              throw "Variable $name is empty or not defined. Check variable group 'maester' and secure file 'maester.pfx'."
+            }
+            if ($value -ne $value.Trim()) {
+              Write-Host "##vso[task.logissue type=warning]Variable $name has leading or trailing spaces."
+            }
+          }
+
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          # "latest" installs the newest stable release (no -AllowPrerelease); any other value pins that version
+          $maesterInstall = @{ Name = 'Maester'; Scope = 'CurrentUser'; Force = $true }
+          if ('${{ parameters.maesterVersion }}' -ne 'latest') { $maesterInstall.RequiredVersion = '${{ parameters.maesterVersion }}' }
+          Install-Module @maesterInstall
+          Install-Module Az.Accounts, ExchangeOnlineManagement, MicrosoftTeams -Scope CurrentUser -Force
+
+          $runZeroTrust = $env:RUN_ZTA -eq 'True'
+          if ($runZeroTrust) {
+            # ZeroTrustAssessment needs PowerShell 7.6+; on an older version Maester skips the pack
+            Write-Host "PowerShell $($PSVersionTable.PSVersion)"
+            Install-Module ZeroTrustAssessment -Scope CurrentUser -Force
+          }
+
+          $certPassword = ConvertTo-SecureString $env:CERTPASSWORD -AsPlainText -Force
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $env:CERT_PATH, $certPassword,
+            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'PersistKeySet, Exportable')
+
+          # The Zero Trust Assessment runs in a child pwsh process that finds the certificate by thumbprint in this store
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+          $store.Open('ReadWrite'); $store.Add($cert); $store.Close()
+
+          # Graph is required: if it fails the job fails
+          Connect-MgGraph -TenantId $env:TENANTID -ClientId $env:CLIENTID -CertificateThumbprint $cert.Thumbprint -NoWelcome
+
+          # Other services are optional: Maester marks their tests Skipped (ServiceNotConnected) if they fail
+          $ErrorActionPreference = 'Continue'
+          $connections = [ordered]@{
+            'Azure'                = { Connect-AzAccount -ServicePrincipal -Tenant $env:TENANTID -ApplicationId $env:CLIENTID -CertificatePath $env:CERT_PATH -CertificatePassword $certPassword -WarningAction SilentlyContinue | Out-Null }
+            'Exchange Online'      = { Connect-ExchangeOnline -AppId $env:CLIENTID -Certificate $cert -Organization $env:ORGANIZATION -ShowBanner:$false }
+            'Security & Compliance'= { Connect-IPPSSession -AppId $env:CLIENTID -Certificate $cert -Organization $env:ORGANIZATION -ShowBanner:$false }
+            'Microsoft Teams'      = { Connect-MicrosoftTeams -TenantId $env:TENANTID -ApplicationId $env:CLIENTID -Certificate $cert | Out-Null }
+          }
+          foreach ($service in $connections.Keys) {
+            try {
+              & $connections[$service]
+              Write-Host "Connected: $service"
+            } catch {
+              Write-Host "##vso[task.logissue type=warning]Could not connect to $service. $($_.Exception.Message)"
+            }
+          }
+
+          $PesterConfiguration = @{
+            TestResult = @{
+              Enabled      = $true
+              OutputPath   = '$(resultsFolder)/test-results.xml'
+              OutputFormat = 'NUnitXml'
+            }
+          }
+
+          # Built-in tests run from the module; -Path adds maester-config*.json and the custom folder of this repository
+          $maesterParams = @{
+            Path                = '$(Build.SourcesDirectory)'
+            PesterConfiguration = $PesterConfiguration
+            OutputFolder        = '$(resultsFolder)'
+          }
+          if ($runZeroTrust) { $maesterParams.Pack = 'ZTA' }
+          Invoke-Maester @maesterParams
+        env:
+          TENANTID: $(TENANTID)
+          CLIENTID: $(CLIENTID)
+          ORGANIZATION: $(ORGANIZATION)
+          CERTPASSWORD: $(CERTPASSWORD)
+          CERT_PATH: $(maesterCert.secureFilePath)
+          RUN_ZTA: ${{ parameters.runZeroTrust }}
+        continueOnError: true
+        displayName: Run Maester
+
+      - publish: $(resultsFolder)
+        artifact: Maester
+        condition: succeededOrFailed()
+        displayName: Publish Maester report
+
+      - task: PublishTestResults@2
+        condition: succeededOrFailed()
+        displayName: Publish test results
+        inputs:
+          testResultsFormat: NUnit
+          testResultsFiles: $(resultsFolder)/test-results.xml
+          testRunTitle: Maester
+          failTaskOnMissingResultsFile: true

@@ -8,6 +8,7 @@ Since Maester 3.0 the tests ship inside the module, so this repository only hold
 | --- | --- |
 | `azure-pipelines.yml` | Schedule, certificate, connections and `Invoke-Maester` |
 | `maester-config.json` | Maester configuration: excluded tests, emergency access accounts, etc. |
+| `scripts/create-entraid-appregistration.ps1` | Creates the app registration, certificate, permissions and roles |
 | `custom/` | (Optional) Your own tests |
 
 It connects app-only with a certificate to Microsoft Graph, Azure, Exchange Online, Security & Compliance and Microsoft Teams.
@@ -21,6 +22,39 @@ It connects app-only with a certificate to Microsoft Graph, Azure, Exchange Onli
 
 This pipeline uses a certificate. Maester recommends workload identity federation when possible, but the Zero Trust Assessment only signs in app-only with a certificate.
 
+The `.pfx` (with the private key) goes to Azure DevOps; the `.cer` (public key) goes to the app registration. Never commit the `.pfx` to the repository: `.gitignore` already excludes it.
+
+### Option A: script (recommended)
+
+[`scripts/create-entraid-appregistration.ps1`](scripts/create-entraid-appregistration.ps1) creates, in one run:
+
+- A single-tenant app registration and its service principal, without a client secret.
+- A certificate registered on the app, exported as `.cer` and, with `-ExportPfx`, as a password-protected `.pfx`.
+- The application permissions Maester and the Zero Trust Assessment need, with admin consent: 50 Microsoft Graph permissions, `Exchange.ManageAsApp` (Exchange Online and Exchange Online Protection), SharePoint `Sites.FullControl.All` and Rights Management `Application.Read.All`.
+- The **Global Reader** and **Security Reader** directory roles.
+- Optionally, the Azure **Reader** role on the scopes you pass with `-AzureScope`.
+
+> [!WARNING]
+> SharePoint `Sites.FullControl.All` is not read-only: it allows changes and deletion across SharePoint. The Zero Trust Assessment uses it for its SharePoint checks. Remove it from the script if you don't need them.
+
+Run it on Windows as a Global Administrator or Privileged Role Administrator:
+
+```powershell
+Connect-MgGraph -TenantId '<tenant-id>' -Scopes 'Application.ReadWrite.All','AppRoleAssignment.ReadWrite.All','RoleManagement.ReadWrite.Directory' -ContextScope Process
+
+# Review the plan without changing anything
+.\scripts\create-entraid-appregistration.ps1 -AppName 'Maester' -ExportPfx -WhatIf
+
+# Create the app; add -AzureScope '/subscriptions/<subscription-id>' to assign Azure Reader
+.\scripts\create-entraid-appregistration.ps1 -AppName 'Maester' -ExportPfx
+```
+
+It writes the `.cer`, the `.pfx` and a JSON summary to `C:\temp\Assessment\Certificates` (change it with `-CertificateOutputPath`), and prints the tenant ID, client ID and certificate thumbprint. Upload the `.pfx` to Azure DevOps as `maester.pfx` (see below). The certificate is valid for two years by default (`-CertificateValidityYears`).
+
+The script can also update an existing app: `-ExistingClientId <client-id> -NewCertificate` adds a new certificate and any missing permissions and roles, keeping the current ones. Run `Get-Help .\scripts\create-entraid-appregistration.ps1 -Full` for every option.
+
+### Option B: manually
+
 Create the certificate on Windows:
 
 ```powershell
@@ -33,11 +67,7 @@ Export-Certificate   -Cert $cert -FilePath .\maester.cer
 Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)"
 ```
 
-The `.pfx` (with the private key) goes to Azure DevOps; the `.cer` (public key) goes to the app registration. Never commit the `.pfx` to the repository: `.gitignore` already excludes it.
-
-### App registration
-
-In Entra ID:
+Then, in Entra ID:
 
 1. **App registrations → New registration**, for example `Maester`.
 2. **Certificates & secrets → Certificates → Upload** the `.cer`.
@@ -108,12 +138,11 @@ The job uses `windows-latest` because the Zero Trust Assessment also looks the c
 
 ## Renew the certificate
 
-The certificate expires after one year. To renew it:
+The certificate expires after two years with the script, or one year with the manual steps. To renew it:
 
-1. Create a new certificate.
-2. Upload the new `.cer` to the app.
-3. Replace the `maester.pfx` secure file and `CERTPASSWORD`.
-4. Delete the old certificate from the app.
+1. Create a new certificate and add it to the app, for example with `.\scripts\create-entraid-appregistration.ps1 -ExistingClientId <client-id> -NewCertificate -ExportPfx`, or manually by uploading the new `.cer`.
+2. Replace the `maester.pfx` secure file and `CERTPASSWORD`.
+3. Delete the old certificate from the app.
 
 ## License
 

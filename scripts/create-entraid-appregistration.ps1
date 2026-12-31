@@ -556,7 +556,15 @@ try {
         Export-Certificate -Cert $certificate -FilePath $cerPath -Confirm:$false -ErrorAction Stop | Out-Null
         if ($ExportPfx) {
             $pfxPath = Join-Path -Path $outputDirectory -ChildPath "$filePrefix.pfx"
-            Export-PfxCertificate -Cert $certificate -FilePath $pfxPath -Password $PfxPassword -Confirm:$false -ErrorAction Stop | Out-Null
+            $pfxExport = @{ Cert = $certificate; FilePath = $pfxPath; Password = $PfxPassword; Confirm = $false; ErrorAction = 'Stop' }
+            # AES-256/SHA256 instead of the TripleDES/SHA1 default; needs Windows 10 1709 / Server 2019 or later
+            if ((Get-Command Export-PfxCertificate).Parameters.ContainsKey('CryptoAlgorithmOption')) {
+                $pfxExport.CryptoAlgorithmOption = 'AES256_SHA256'
+            }
+            else {
+                Write-Warning 'This Windows version cannot export the PFX with AES-256; using the default TripleDES/SHA1 encryption.'
+            }
+            Export-PfxCertificate @pfxExport | Out-Null
         }
         $keyCredential = @{
             Type = "AsymmetricX509Cert"

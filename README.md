@@ -16,7 +16,10 @@ It connects app-only with a certificate to Microsoft Graph, Azure, Exchange Onli
 
 ### Certificate
 
-A certificate is used because Exchange Online, Security & Compliance, Teams and the Zero Trust Assessment don't support a client secret for app-only sign-in.
+> [!CAUTION]
+> As the [Maester documentation](https://maester.dev/docs/monitoring/azure-devops) says, client secret authentication is not recommended for long-term automation: client secrets expire, require manual rotation and manual updates in your pipeline variables.
+
+This pipeline uses a certificate. Maester recommends workload identity federation when possible, but the Zero Trust Assessment only signs in app-only with a certificate.
 
 Create the certificate on Windows:
 
